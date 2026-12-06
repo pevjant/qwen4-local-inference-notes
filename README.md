@@ -138,16 +138,63 @@ Apple M5 Pro 64GB에서 최종 배포한 Splash 1.7.6 설정은 `--weights auto`
 | `c=5` (`L=6`) | 63.3 / 68.6 / 343.1 | FAIL (< 70) | 112.4 / 115.3 / 576.6 | PASS |
 | `c=6` (`L=6`) | 57.8 / 62.8 / 376.5 | FAIL (< 70) | 103.5 / 105.0 / 630.3 | PASS |
 
-운영할 때 빼놓지 말아야 할 변수는 프리필 경합이다. 다른 에이전트들이 디코딩하는 도중에 한 에이전트가 16K 콜드 프리필(약 6초)을 시작하면 Splash의 `--decode-share 0.5` 스케줄러가 그 프리필 구간 동안 기존 디코더 속도를 35~57 tok/s로 일시 제한한다. 웜 프리픽스 동시 디코딩 기준으로 70 tok/s 하한을 지키려면 한국어 에이전트는 4개(`--max-concurrent-requests 4`, 256K ctx/req, RAM 1M KV 풀, `--ple-memory off`, `--max-cache-disk 0`)가 실용 상한이고 코드 에이전트는 6개 이상까지 동시에 운용할 수 있다.
+운영할 때 빼놓지 말아야 할 변수는 프리필 경합이다. 다른 에이전트들이 디코딩하는 도중에 한 에이전트가 16K 콜드 프리필(약 6초)을 시작하면 Splash의 `--decode-share 0.5` 스케줄러가 그 프리필 구간 동안 기존 디코더 속도를 35~57 tok/s로 일시 제한한다. 웜 프리픽스 동시 디코딩 기준으로 70 tok/s 하한을 지키려면 한국어 에이전트는 4개(`--max-concurrent-requests 4`, 256K ctx/req, RAM 1M KV 풀, `--ple-memory off`, `--max-cache-disk 0`)가 실용 상한이고 코드 에이전트나 혼합 팬아웃은 `--max-concurrent-requests 6`까지 올려 운용할 수 있다.
 
-## 5. 장비별 최종 선택 정리
+## 5. Windows RTX 4090 동시 에이전트 한계와 슬롯 스케일링
 
-Windows RTX 4090은 24GB VRAM과 WDDM 1,024 MiB 여유선 안에서 전문가 대여량과 호스트 RAM 대화 캐시를 맞추는 작업이 핵심이었다. Q6_K 헤드 복원으로 117 MiB를 확보한 뒤 `auto:16384`와 `STRATA_KV_PREFETCH=1` 및 `STRATA_PREFILL_WARM=1`에 `--conversation-cache-mib 8192`를 묶어 247K~473K 콜드 프리필을 69~78% 끌어올렸다. 한국어 DFlash2 프로젝션 증류(`ko-s2proj`)까지 실제 디코딩 이득으로 이어졌다.
+Windows RTX 4090 24GB에서도 Strata v0.2.27(`q4_lite`, `ko-s2proj` DFlash2, `Q6_K` 헤드, `--kv int8 --kv-resident 20480`, `--expert-cache auto`) 환경에서 동시 에이전트 한계를 직접 측정했다. Strata 로그와 실측을 뜯어보니 RTX 4090의 병렬 상한을 가르는 구조 제약 두 가지가 드러났다.
 
-Apple M5 Pro 64GB는 넉넉한 통합 메모리 덕분에 16K 멀티탭 전환이 `disk 0`만으로 108 ms 안에 끝나고 256K 컨텍스트 4~6개 에이전트 동시 실행이 RAM 안에서 소화된다. 대신 `splash.metallib`에 GGUF `Q4_K`용 INT8 커널이 없어 `--activations bf16`이 고정값이고 `--verify-rows auto` 스케줄러 특성상 DFlash2 한국어 증류도 실익이 없어 원본을 유지하는 편이 낫다.
+첫째 원인은 `--max-context`가 슬롯마다 통째로 할당되는 메모리 구조다. 슬롯당 512K(`p2_512k`, `p4_512k`)를 주면 세션 슬롯 하나당 VRAM 1.03 GiB와 고정(pinned) RAM 5.16 GiB가 빠진다. `parallel=4`로 띄우면 슬롯 4개만으로 VRAM 4.11 GiB를 점유하면서 `--expert-cache auto`가 10,240개 중 6,807개(66.5%, 디코딩 히트율 67.1%)까지 쪼그라들었다. 슬롯당 `--max-context`를 128K(`p3_128k`, `p4_128k`)로 낮추자 슬롯당 VRAM이 1.03 GiB에서 0.46 GiB로 절반 이상 줄고 고정 RAM도 5.16 GiB에서 1.29 GiB로 4분의 1이 됐다. 덕분에 `--expert-cache auto`가 `p3_128k`에서 8,826개(86.2%, 히트 83.4%)까지 올라오고 `p4_128k`에서도 8,571개(83.7%, 히트 79.7%)로 회복됐다. 슬롯당 컨텍스트를 64K(`p4_64k`)로 더 내려 슬롯 VRAM을 0.37 GiB(고정 RAM 0.64 GiB, `ec=8,811`, 최저 여유 VRAM 1,392 MiB)까지 줄여 봤지만 `c=4` 디코딩 속도는 한국어 평균 59.6과 코드 평균 68.8 및 혼합 평균 67.8 tok/s로 거의 변하지 않았다.
+
+### Strata 슬롯당 `--max-context` 메모리 스케일링 실측 (RTX 4090 24GB)
+
+| 프로파일 | 슬롯 수 / 슬롯당 컨텍스트 | 슬롯당 VRAM | 슬롯당 고정 RAM | `--expert-cache auto` (비율 / 디코딩 히트율) | 비고 |
+|---|---|---:|---:|---|---|
+| `p4_512k` | 4 / 512K | 1.03 GiB | 5.16 GiB | 6,807 / 10,240 (66.5% / 67.1%) | 4슬롯 합계 VRAM 4.11 GiB 점유 |
+| `p3_128k` | 3 / 128K (총 384K) | 0.46 GiB | 1.29 GiB | 8,826 / 10,240 (86.2% / 83.4%) | 최저 여유 VRAM 1,099 MiB |
+| `p4_128k` | 4 / 128K (총 512K) | 0.46 GiB | 1.29 GiB | 8,571 / 10,240 (83.7% / 79.7%) | 8-row 창 한계로 `c=4` 하한 미달 |
+| `p4_64k` | 4 / 64K (총 256K) | 0.37 GiB | 0.64 GiB | 8,811 / 10,240 | 최저 여유 VRAM 1,392 MiB, `c=4` 속도 개선 미미 |
+| `p6_384k` | 6 / 64K (총 384K) | - | 부분 폴백 | 6,338 / 10,240 | `cudaHostRegister` 고정 RAM 부분 폴백 |
+
+둘째 원인이 바로 공유 8-row 검증 창(`STRATA_BATCH_DF2`) 한계다. Strata는 슬롯마다 23 MiB짜리 전용 DFlash2 K/V 링을 따로 두지만 단일 GPU에서 활성 배치 슬롯 전체가 하나의 8-row 검증 창을 나눠 쓴다. 단독 실행(`c=1`)은 1개 슬롯이 8개 행을 온전히 써서 한국어 197.2 tok/s와 코드 340.9 tok/s가 나온다. `c=2`(`p3_128k`, 슬롯당 4행)에서는 한국어 최저 89.4 tok/s(평균 97.7 / 합산 195.4 tok/s)와 코드 최저 120.6 tok/s(평균 134.4 / 합산 268.8 tok/s) 및 한국어 1개와 코드 1개 혼합 105.0과 129.5 tok/s(합산 234.5 tok/s)로 전부 70 tok/s를 넉넉히 넘겼다. `c=3`(`p3_128k`, `ec=8,826`, 최저 여유 VRAM 1,099 MiB, 슬롯당 약 2.7행)에 들어가면 한국어 단독 3개(`ko_c3`)는 평균 75.0 tok/s(합산 224.9 tok/s)지만 최저 슬롯이 65.8 tok/s로 70선 아래에 살짝 걸렸다. 반면 코드 3개(`code_c3`)는 최저 86.8 tok/s(평균 96.3 / 합산 288.8 tok/s)로 통과했고 한국어 메인 1개에 코드 서브에이전트 2개를 섞은 `mixed_c3`도 82.9와 95.1 및 104.5 tok/s(평균 94.2 / 합산 282.5 tok/s)로 3개 슬롯 모두 70 tok/s 하한을 넘겼다.
+
+하지만 `c=4`(`p4_128k`, `p4_64k`)부터는 슬롯당 검증 행이 2행으로 줄면서 슬롯당 드래프트가 최대 1토큰에 묶인다. 이때 한국어 최저 51.3~51.8 tok/s(평균 59.6~59.9 tok/s)와 코드 최저 57.9 tok/s(평균 68.6~68.8 tok/s) 및 혼합 최저 55.2~56.9 tok/s(평균 66.7~67.8 tok/s)로 전 구간이 70 tok/s 하한을 넘지 못했다. `c=6`(`p6_384k`, `ec=6,338`)에서는 `cudaHostRegister` 고정 RAM 부분 폴백까지 겹쳐 한국어 최저 29.7 tok/s(평균 40.3 tok/s)와 코드 최저 32.6 tok/s(평균 48.5 tok/s) 및 혼합 최저 29.9 tok/s(평균 42.4 tok/s)까지 떨어진다.
+
+### RTX 4090 동시 에이전트 실측 (`STRATA_BATCH_DF2` 8-row 공유 검증 창)
+
+| 동시 요청 (`c`) | 프로파일 / 슬롯당 검증 행 | 한국어 min / avg / agg (tok/s) | 코드 min / avg / agg (tok/s) | 혼합 min / avg / agg (tok/s) | `>= 70` 판정 |
+|---|---|---|---|---|---|
+| `c=1` | 단독 / 8행 | 197.2 | 340.9 | - | PASS |
+| `c=2` | `p3_128k` / 4행 | 89.4 / 97.7 / 195.4 | 120.6 / 134.4 / 268.8 | 105.0, 129.5 (agg 234.5) | 전 구간 PASS |
+| `c=3` | `p3_128k` / ~2.7행 | 65.8 / 75.0 / 224.9 (`[84.1, 75.0, 65.8]`) | 86.8 / 96.3 / 288.8 | 82.9 / 94.2 / 282.5 (`[82.9, 95.1, 104.5]`) | 코드·혼합 PASS, 한국어 단독 min 소폭 미달 |
+| `c=4` | `p4_128k` · `p4_64k` / 2행 (드래프트 <=1) | 51.3~51.8 / 59.6~59.9 | 57.9 / 68.6~68.8 | 55.2~56.9 / 66.7~67.8 | 전 구간 FAIL |
+| `c=6` | `p6_384k` / `ec=6,338` | 29.7 / 40.3 | 32.6 / 48.5 | 29.9 / 42.4 | 전 구간 FAIL |
+
+프리필 경합도 함께 쟀다. `p4_512k`에서 디코더 3개가 도는 중에 15K 콜드 프리필 1건이 겹치자 콜드 프리필은 4.80초가 걸렸고 실행 중이던 디코더 3개는 30.7과 102.4 및 84.4 tok/s를 기록하며 1개 슬롯이 일시적으로 30.7 tok/s까지 눌렸다.
+
+## 6. 듀얼 머신 역할 분담과 최종 선택
+
+에이전트당 70 tok/s 하한을 기준으로 보면 두 장비의 최적 역할이 선명하게 갈린다.
+
+Windows RTX 4090 24GB(Strata)는 단일 초고속 장문 작업에 가장 강하다. `c=1` 기준 197~400 tok/s 디코딩에 512K 컨텍스트를 소화하고 247K 콜드 프리필은 33.1초로 M5 Pro(112.69초)보다 3.4배 빠르다. Q6_K 헤드 복원으로 117 MiB를 확보한 뒤 `auto:16384`와 `STRATA_KV_PREFETCH=1` 및 `STRATA_PREFILL_WARM=1`에 `--conversation-cache-mib 8192`를 묶어 247K~473K 프리필을 69~78% 끌어올렸고 `ko-s2proj` 증류로 한국어 디코딩 이득까지 챙겼다. 다중 에이전트로 쓸 때는 `"parallel": 3`과 슬롯당 `--max-context 131072`(총 384K) 및 `--expert-cache auto`와 `--vram-reserve-mib 1536` 조합으로 한국어 메인 1개와 영어/코드 서브에이전트 2개(82.9~104.5 tok/s)까지가 실용 상한이다.
+
+Apple M5 Pro 64GB(Splash)는 다중 에이전트 병렬 팬아웃에 유리하다. 넉넉한 통합 메모리 덕분에 16K 멀티탭 전환이 `disk 0`만으로 108 ms 안에 끝나고 `--max-concurrent-requests 6`과 슬롯당 `--max-context 262144`(RAM 내 약 1M KV 풀) 구성으로 한국어 에이전트 4개(73.4~77.8 tok/s)나 코드 에이전트 6개 이상(최저 103.5~평균 105.0, 합산 630 tok/s)은 물론 한국어 메인 1개와 영어/코드 서브에이전트 4~6개를 동시에 돌린다. 대신 `splash.metallib`에 GGUF `Q4_K`용 INT8 커널이 없어 `--activations bf16`이 고정값이고 `--verify-rows auto` 스케줄러 특성상 DFlash2 한국어 증류도 실익이 없어 원본을 유지한다.
+
+### Mac vs Windows 듀얼 머신 최종 비교 (`>= 70 tok/s` 하한 기준)
+
+| 항목 | Windows RTX 4090 24GB (Strata v0.2.27) | Apple M5 Pro 64GB (Splash 1.7.6) |
+|---|---|---|
+| 단독 디코딩 (`c=1`) | 197~400 tok/s (`ko-s2proj` DFlash2) | 122.5 (한국어) / 230.5 tok/s (코드, 원본 DFlash2) |
+| 247K 콜드 프리필 | 33.1s (7,462 tok/s, 3.4x 빠름) | 112.69s (2,183 tok/s) |
+| 최대 단일 컨텍스트 | 512K (`ec=8400`) | 256K (`--max-context 262144`) |
+| 동시 한국어 에이전트 (`>= 70`) | 2개 안정 (`c=3` avg 75.0 / min 65.8) | 4개 (`c=4` min 73.4 / avg 77.8 / agg 311.2) |
+| 동시 코드 / 혼합 에이전트 (`>= 70`) | 3개 (`mixed_c3` 82.9~104.5, `code_c3` min 86.8) | 6개+ (`code_c6` min 103.5 / agg 630.3, 혼합 1 Ko + 4~6 En/Code) |
+| 병렬 상한 병목 | 공유 8-row 검증 창 (`STRATA_BATCH_DF2`) + 슬롯당 VRAM | GPU 대역폭 + 16K 프리필 시 `--decode-share 0.5` 일시 스로틀 |
+| 최적 역할 | 단일 초고속 장문 작업 / 3슬롯 혼합 에이전트 | 4~6+ 다중 에이전트 병렬 팬아웃 |
 
 ## 저장소 구성
 
-- `configs/windows-rtx4090-strata-8400.json` / `.ps1`: Windows RTX 4090 Strata v0.2.27 (`ec=8400`, `auto:16384`, `conv=8192`) 채택 설정 예시
-- `configs/macos-m5pro-splash.json` / `.sh`: Apple M5 Pro 64GB Splash 1.7.6 (`--weights auto`, `--activations bf16`, `--max-concurrent-requests 4`) 채택 설정 예시
+- `configs/windows-rtx4090-strata-8400.json` / `.ps1`: Windows RTX 4090 단일 장문(512K, `ec=8400`, `auto:16384`, `conv=8192`) 채택 설정 예시
+- `configs/windows-rtx4090-strata-p3-128k.json`: Windows RTX 4090 다중 에이전트(`parallel=3`, 슬롯당 128K = 총 384K, `--expert-cache auto`, `--vram-reserve-mib 1536`) 채택 설정 예시
+- `configs/macos-m5pro-splash.json` / `.sh`: Apple M5 Pro 64GB Splash 1.7.6 (`--weights auto`, `--activations bf16`, `--max-concurrent-requests 6`) 채택 설정 예시
 - `data/summary_metrics.json`: 본 문서의 전 구간 실측 수치 원본 JSON

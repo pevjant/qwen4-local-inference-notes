@@ -1,5 +1,6 @@
 {
-  "profile": "macos-m5pro-64gb-splash-256k-c4",
+  "profile": "macos-m5pro-64gb-splash-256k-c6",
+  "role": "Multi-agent parallel fan-out (4 Korean agents, 6+ Code agents, or 1 Korean main + 4-6 English/Code subagents)",
   "hardware": {
     "soc": "Apple M5 Pro (18 CPU cores, 20 GPU cores, Metal 4)",
     "memory": "64GB Unified Memory",
@@ -21,13 +22,14 @@
     "expert_memory": "off",
     "max_context": 262144,
     "max_cache_disk": "0",
-    "max_concurrent_requests": 4,
+    "max_concurrent_requests": 6,
     "decode_share_default": 0.5
   },
   "capacity_notes": {
-    "total_kv_pool_ram": "1M tokens (4 x 256K ctx/req)",
-    "korean_agent_floor_70_tok_s": "up to 4 concurrent agents (min 73.4 tok/s at c=4; drops to 63.3 at c=5)",
-    "code_agent_floor_70_tok_s": "6+ concurrent agents (min 103.5 tok/s, agg 630.3 tok/s at c=6)",
+    "total_kv_pool_ram": "~1M tokens in unified RAM (256K ctx/slot)",
+    "korean_agent_floor_70_tok_s": "up to 4 concurrent Korean agents (min 73.4 / avg 77.8 / agg 311.2 tok/s at c=4; drops to min 63.3 at c=5)",
+    "code_agent_floor_70_tok_s": "6+ concurrent Code agents (min 103.5 / avg 105.0 / agg 630.3 tok/s at c=6)",
+    "mixed_fanout": "1 Korean main + 4-6 English/Code subagents",
     "prefill_contention_caveat": "16K cold prefill (~6s) temporarily throttles active decoders to 35-57 tok/s under --decode-share 0.5"
   },
   "rejected_options": [

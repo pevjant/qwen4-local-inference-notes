@@ -20,4 +20,4 @@ exec splash serve \
   --expert-memory off \
   --max-context 262144 \
   --max-cache-disk 0 \
-  --max-concurrent-requests 4
+  --max-concurrent-requests 6
