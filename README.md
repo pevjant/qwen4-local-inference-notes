@@ -1,3 +1,5 @@
+> 이 노트는 [pevjant/study](https://github.com/pevjant/study/tree/main/qwen4-local-inference-notes) 저장소로 옮겼다. 이 저장소는 보관용으로만 남겨 둔다.
+
 # Qwen4-35B-A3B 로컬 추론 최적화 실측 노트
 
 Apple M5 Pro 64GB와 Windows RTX 4090 24GB 두 장비에서 Qwen4-35B-A3B 로컬 추론을 튜닝하며 측정한 기록이다. 같은 가중치를 올려도 통합 메모리 기반 Splash 1.7.6과 WDDM 환경의 Strata v0.2.27은 병목 지점이 완전히 다르게 나타난다. 프리필 지연과 한국어 투기적 디코딩(speculative decoding)에 더해 탭 전환 캐시와 동시 에이전트 처리량까지 직접 측정했다. 실험마다 어떤 선택지를 기각했고 무엇을 채택했는지 실측 수치와 함께 정리한다.
